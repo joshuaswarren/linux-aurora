@@ -85,7 +85,7 @@
  * (_inboxEmptyInterruptIndex() = 0, _outboxNotEmptyInterruptIndex() = 1)
  * but not yet observed for GFX. By default the provider therefore never
  * enables either GPU mailbox interrupt: apple_mbox_start() starts a
- * one-jiffy receive poller, and a full TX FIFO is waited out by sleeping
+ * 200 us receive poller, and a full TX FIFO is waited out by sleeping
  * polls. Only ascwrap_v8_rx_irq=1 (requires user approval) uses the
  * recv-not-empty line; even then a line that keeps firing with nothing to
  * read is disabled and receive falls back to the poller. Every post-office
@@ -812,7 +812,7 @@ EXPORT_SYMBOL(apple_mbox_poll);
  * The period is 200 us, not the old one-jiffy delayed work: the poller is what
  * makes GPU completion visible to userspace, and at CONFIG_HZ=250 a jiffy is
  * 4 ms, which userspace measured as a flat ~5 ms per mx.eval wait. The hrtimer
- * costs two MMIO reads per fire, which is near-free when the line is idle.
+ * costs a few MMIO reads per fire, which is near-free when the line is idle.
  */
 static enum hrtimer_restart apple_mbox_v8_rx_poll_timer_fn(struct hrtimer *timer)
 {
