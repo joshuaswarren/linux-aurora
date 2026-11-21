@@ -31,7 +31,7 @@
 #include <linux/soc/apple/mailbox.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
-#include <linux/workqueue.h>
+#include <linux/hrtimer.h>
 
 #define APPLE_ASC_MBOX_CONTROL_FULL BIT(16)
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
@@ -106,7 +106,7 @@
 /* apple_mbox_ascwrap_v6_lifecycle.missing bit: CPU control not approved. */
 #define APPLE_ASCWRAP_V8_MISSING_CPU_CONTROL_APPROVAL BIT(0)
 /* Receive poll period (poll-only mode, or after the storm guard tripped). */
-#define APPLE_ASCWRAP_V8_RX_POLL_JIFFIES 1
+#define APPLE_ASCWRAP_V8_RX_POLL_NS 200000
 /* Consecutive recv interrupts that drained nothing before the line is cut. */
 #define APPLE_ASCWRAP_V8_RX_STORM_LIMIT 1000
 
@@ -240,7 +240,7 @@ struct apple_mbox_priv {
 	unsigned int rx_irq_empty_run;
 	/* rx_lock: an unpowered-PSD receive skip was logged this activation. */
 	bool rx_psd_skip_logged;
-	struct delayed_work rx_poll_work;
+	struct hrtimer rx_poll_timer;
 };
 
 static struct apple_mbox_priv *apple_mbox_to_priv(struct apple_mbox *mbox)
@@ -772,7 +772,8 @@ static void apple_mbox_v8_rx_irq_guard(struct apple_mbox *mbox, int drained)
 	dev_err(mbox->dev,
 		"ASCWrap v8 recv-not-empty IRQ %d fired %u times without a message; disabled, receive falls back to polling\n",
 		mbox->irq_recv_not_empty, priv->rx_irq_empty_run);
-	queue_delayed_work(system_highpri_wq, &priv->rx_poll_work, 0);
+	hrtimer_start(&priv->rx_poll_timer, ns_to_ktime(APPLE_ASCWRAP_V8_RX_POLL_NS),
+		      HRTIMER_MODE_REL);
 }
 
 static irqreturn_t apple_mbox_recv_irq(int irq, void *data)
@@ -806,19 +807,24 @@ int apple_mbox_poll(struct apple_mbox *mbox)
 }
 EXPORT_SYMBOL(apple_mbox_poll);
 
-/* ASCWrap v8 receive poller: poll-only mode, or after the storm guard. */
-static void apple_mbox_v8_rx_poll_work(struct work_struct *work)
+/* ASCWrap v8 receive poller: poll-only mode, or after the storm guard.
+ *
+ * The period is 200 us, not the old one-jiffy delayed work: the poller is what
+ * makes GPU completion visible to userspace, and at CONFIG_HZ=250 a jiffy is
+ * 4 ms, which userspace measured as a flat ~5 ms per mx.eval wait. The hrtimer
+ * costs two MMIO reads per fire, which is near-free when the line is idle.
+ */
+static enum hrtimer_restart apple_mbox_v8_rx_poll_timer_fn(struct hrtimer *timer)
 {
-	struct apple_mbox_priv *priv = container_of(to_delayed_work(work),
-						    struct apple_mbox_priv,
-						    rx_poll_work);
+	struct apple_mbox_priv *priv = container_of(timer, struct apple_mbox_priv,
+						    rx_poll_timer);
 	struct apple_mbox *mbox = &priv->mbox;
 
 	if (!READ_ONCE(mbox->active) || READ_ONCE(mbox->removing))
-		return;
+		return HRTIMER_NORESTART;
 	apple_mbox_poll(mbox);
-	queue_delayed_work(system_highpri_wq, &priv->rx_poll_work,
-			   APPLE_ASCWRAP_V8_RX_POLL_JIFFIES);
+	hrtimer_forward_now(timer, ns_to_ktime(APPLE_ASCWRAP_V8_RX_POLL_NS));
+	return HRTIMER_RESTART;
 }
 
 /* lifecycle_lock held, mbox->active already set. */
@@ -834,7 +840,8 @@ static void apple_mbox_v8_rx_start(struct apple_mbox *mbox)
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 
 	if (priv->rx_poll_only)
-		queue_delayed_work(system_highpri_wq, &priv->rx_poll_work, 0);
+		hrtimer_start(&priv->rx_poll_timer, ns_to_ktime(APPLE_ASCWRAP_V8_RX_POLL_NS),
+			      HRTIMER_MODE_REL);
 	else
 		enable_irq(mbox->irq_recv_not_empty);
 }
@@ -842,8 +849,8 @@ static void apple_mbox_v8_rx_start(struct apple_mbox *mbox)
 /*
  * lifecycle_lock held (or removal), mbox->active already cleared. The storm
  * guard and this path each claim rx_irq_live under rx_lock, so exactly one
- * of them balances the enable_irq(). The poller re-queues itself, which
- * cancel_delayed_work_sync() handles; it never takes lifecycle_lock.
+ * of them balances the enable_irq(). The poller re-arms itself, which
+ * hrtimer_cancel() handles; it never takes lifecycle_lock.
  */
 static void apple_mbox_v8_rx_stop(struct apple_mbox *mbox)
 {
@@ -858,7 +865,7 @@ static void apple_mbox_v8_rx_stop(struct apple_mbox *mbox)
 
 	if (live)
 		disable_irq(mbox->irq_recv_not_empty);
-	cancel_delayed_work_sync(&priv->rx_poll_work);
+	hrtimer_cancel(&priv->rx_poll_timer);
 }
 
 int apple_mbox_start(struct apple_mbox *mbox)
@@ -988,7 +995,7 @@ static void apple_mbox_quiesce(void *data)
 	}
 	/* The v8 poller also stops on the removal fence; make sure it is gone. */
 	if (apple_mbox_has_rx_poller(mbox))
-		cancel_delayed_work_sync(&apple_mbox_to_priv(mbox)->rx_poll_work);
+		hrtimer_cancel(&apple_mbox_to_priv(mbox)->rx_poll_timer);
 
 	if (!mbox->hw->rx_poll_required) {
 	/* Serialize once-only masking with the IRQ and send-error paths. */
@@ -1141,7 +1148,7 @@ static int apple_mbox_probe_ascwrap_v8(struct platform_device *pdev,
 	mbox->ascwrap_v6.missing = ascwrap_v8_cpu_control ?
 		0 : APPLE_ASCWRAP_V8_MISSING_CPU_CONTROL_APPROVAL;
 	priv->rx_poll_only = !ascwrap_v8_rx_irq;
-	INIT_DELAYED_WORK(&priv->rx_poll_work, apple_mbox_v8_rx_poll_work);
+	hrtimer_setup(&priv->rx_poll_timer, apple_mbox_v8_rx_poll_timer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	mbox->wrapper_regs = devm_platform_ioremap_resource_byname(pdev, "wrapper");
 	if (IS_ERR(mbox->wrapper_regs))
@@ -1292,7 +1299,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	init_completion(&mbox->tx_empty);
 	if (mbox->hw->rx_poll_required) {
 		priv->rx_poll_only = true;
-		INIT_DELAYED_WORK(&priv->rx_poll_work, apple_mbox_v8_rx_poll_work);
+		hrtimer_setup(&priv->rx_poll_timer, apple_mbox_v8_rx_poll_timer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 		mbox->irq_recv_not_empty = mbox->irq_send_empty = -1;
 		dev_info(dev, "J873 PMP postoffice: paired transfers, bounded polling, no IRQ claim\n");
 		goto setup_pm;
