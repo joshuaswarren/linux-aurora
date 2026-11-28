@@ -26,6 +26,7 @@ properties:
       - apple,t6021-ane
       - apple,t6022-ane
       - apple,t8112-ane
+      - apple,t8132-ane
       - apple,t8140-ane
 
   reg:
@@ -78,6 +79,12 @@ properties:
       IOVA-only reservation of the firmware entry alias in the ANE DART
       address space.
 
+  apple,ane-type:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The ANE type word the ADT carries on the ane node. 0x100 selects
+      the H16 engine interface.
+
 required:
   - compatible
   - reg
@@ -91,23 +98,14 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8140-ane
+            enum:
+              - apple,t8132-ane
+              - apple,t8140-ane
     then:
       properties:
-        reg:
-          maxItems: 1
-        reg-names:
-          maxItems: 1
         interrupts:
           minItems: 2
         interrupt-names: false
-        iommus:
-          minItems: 3
-        power-domains:
-          maxItems: 1
-        resets: false
-        mboxes: false
-        memory-region: false
     else:
       properties:
         interrupts:
@@ -116,6 +114,49 @@ allOf:
           minItems: 5
       required:
         - interrupt-names
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8140-ane
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names:
+          maxItems: 1
+        iommus:
+          minItems: 3
+        power-domains:
+          maxItems: 1
+        resets: false
+        mboxes: false
+        memory-region: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8132-ane
+    then:
+      properties:
+        reg:
+          minItems: 2
+          maxItems: 2
+        reg-names:
+          minItems: 2
+          maxItems: 2
+        iommus:
+          minItems: 3
+        power-domains:
+          minItems: 5
+          maxItems: 5
+        resets: false
+        mboxes: false
+        memory-region: false
+      required:
+        - apple,ane-type
 
   - if:
       properties:

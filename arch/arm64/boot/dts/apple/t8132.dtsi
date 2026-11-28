@@ -451,6 +451,65 @@
 
 			status = "disabled";
 		};
+
+		/*
+		 * The T8132 ANE is an H16 block: the ASC coprocessor and its
+		 * mailbox live inside the engine window (mailbox register
+		 * block at engine + 0x1608000). Which of IRQ 629 and 642 is
+		 * the mailbox receive line is not established, so no mailbox
+		 * node is described yet; the backend polls the ASC.
+		 * Everything stays disabled until H16 firmware boot is proven
+		 * on hardware.
+		 */
+		ane_dart0: iommu@501800000 {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			reg = <0x5 0x01800000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_ane_sys>;
+
+			status = "disabled";
+		};
+
+		ane_dart1: iommu@501820000 {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			reg = <0x5 0x01820000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_ane_sys>;
+
+			status = "disabled";
+		};
+
+		ane_dart2: iommu@501840000 {
+			compatible = "apple,t8132-dart", "apple,t8110-dart";
+			reg = <0x5 0x01840000 0x0 0xc000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 630 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_ane_sys>;
+
+			status = "disabled";
+		};
+
+		ane: ane@500000000 {
+			compatible = "apple,t8132-ane";
+			reg = <0x5 0x00000000 0x0 0x2000000>,
+				<0x3 0x80700000 0x0 0x18000>;
+			reg-names = "engine", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 629 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 642 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ane_dart0 0>, <&ane_dart1 0>, <&ane_dart2 0>;
+			power-domains = <&ps_ane_sys>, <&ps_ane_mpm>,
+					<&ps_ane_cpu>, <&ps_ane_td>,
+					<&ps_ane_base>;
+			apple,ane-type = <0x100>;
+
+			status = "disabled";
+		};
 	};
 
 	timer {
