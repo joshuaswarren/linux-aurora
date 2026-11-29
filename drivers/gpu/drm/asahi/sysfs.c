@@ -405,6 +405,7 @@ EXPORT_SYMBOL_GPL(asahi_sysfs_register_idle);
  * short work such as token decode; restoring the printed stock value rolls back.
  */
 static bool asahi_pstate_file;
+static bool asahi_min_pstate_file;
 
 static ssize_t gpu_base_pstate_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
@@ -427,6 +428,33 @@ static ssize_t gpu_base_pstate_store(struct device *dev,
 
 static DEVICE_ATTR_RW(gpu_base_pstate);
 
+/*
+ * The firmware's absolute pstate floor (min_pstate in HwDataA), hardcoded to
+ * P1 at init. Raising it keeps the DVFS governor at or above the floor across
+ * the short gaps between decode submits; writing 1 back restores stock P1
+ * idle behavior.
+ */
+static ssize_t gpu_min_pstate_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", asahi_gpu_min_pstate_get());
+}
+
+static ssize_t gpu_min_pstate_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	u32 pstate;
+	int ret;
+
+	if (kstrtou32(buf, 0, &pstate))
+		return -EINVAL;
+	ret = asahi_gpu_min_pstate_set(pstate);
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(gpu_min_pstate);
+
 int asahi_sysfs_register_pstate(struct device *dev)
 {
 	int ret;
@@ -434,9 +462,17 @@ int asahi_sysfs_register_pstate(struct device *dev)
 	if (!dev)
 		return -ENODEV;
 	ret = device_create_file(dev, &dev_attr_gpu_base_pstate);
-	if (!ret)
-		asahi_pstate_file = true;
-	return ret;
+	if (ret)
+		return ret;
+	asahi_pstate_file = true;
+	ret = device_create_file(dev, &dev_attr_gpu_min_pstate);
+	if (ret) {
+		device_remove_file(dev, &dev_attr_gpu_base_pstate);
+		asahi_pstate_file = false;
+		return ret;
+	}
+	asahi_min_pstate_file = true;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(asahi_sysfs_register_pstate);
 
@@ -461,6 +497,10 @@ void asahi_sysfs_unregister(struct device *dev, void *handle)
 	if (asahi_pstate_file) {
 		device_remove_file(dev, &dev_attr_gpu_base_pstate);
 		asahi_pstate_file = false;
+	}
+	if (asahi_min_pstate_file) {
+		device_remove_file(dev, &dev_attr_gpu_min_pstate);
+		asahi_min_pstate_file = false;
 	}
 	kfree(stats);
 }

@@ -464,9 +464,11 @@ impl platform::Driver for AsahiPlatformDriver {
 
         let stats = gpu.stats_snapshot();
         let debug_stats = gpu.raw_stats_snapshot();
-        // The live base-pstate floor file only exists when the backend can
-        // change HwDataA at runtime (G13/G14; the others report (0, 0)).
-        let pstate_gpu = (gpu.base_pstate_bounds() != (0, 0)).then(|| gpu.clone());
+        // The live pstate floor files only exist when the backend can change
+        // HwDataA at runtime (G13/G14; the others report (0, 0)).
+        let pstate_gpu = (gpu.base_pstate_bounds() != (0, 0)
+            || gpu.min_pstate_bounds() != (0, 0))
+        .then(|| gpu.clone());
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is

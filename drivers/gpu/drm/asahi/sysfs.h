@@ -43,5 +43,7 @@ void asahi_sysfs_unregister(struct device *dev, void *handle);
 void asahi_set_mem_limit_pct(u32 pct);
 u32 asahi_gpu_base_pstate_get(void);
 int asahi_gpu_base_pstate_set(u32 pstate);
+u32 asahi_gpu_min_pstate_get(void);
+int asahi_gpu_min_pstate_set(u32 pstate);
 
 #endif /* _ASAHI_SYSFS_H */

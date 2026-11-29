@@ -34,7 +34,7 @@ extern "C" {
 
 kernel::sync::global_lock! {
     // SAFETY: Module initialization initializes this lock before any GPU probes.
-    unsafe(uninit) static BASE_PSTATE_GPU: Mutex<Option<Arc<dyn gpu::Gpu>>> = None;
+    unsafe(uninit) static PSTATE_GPU: Mutex<Option<Arc<dyn gpu::Gpu>>> = None;
     // `Mutex` resolves inside `global_lock!`'s own expansion.
 }
 
@@ -42,13 +42,14 @@ kernel::sync::global_lock! {
 ///
 /// # Safety
 ///
-/// Must run once, before the first `gpu_base_pstate` attribute access.
+/// Must run once, before the first `gpu_base_pstate`/`gpu_min_pstate`
+/// attribute access.
 pub(crate) unsafe fn init() {
     // SAFETY: The caller runs this once during module initialization.
-    unsafe { BASE_PSTATE_GPU.init() };
+    unsafe { PSTATE_GPU.init() };
 }
 
-/// Register the G13/G14 live `gpu_base_pstate` attribute on this GPU's device.
+/// Register the G13/G14 live pstate attributes on this GPU's device.
 ///
 /// Retains `gpu` until [`unregister_pstate`]; the C attribute calls the exports
 /// below, which drop to `-ENODEV`/`0` once it is cleared.
@@ -61,29 +62,49 @@ pub(crate) fn register_pstate(
     if ret < 0 {
         Err(kernel::error::Error::from_errno(ret))
     } else {
-        *BASE_PSTATE_GPU.lock() = Some(gpu);
+        *PSTATE_GPU.lock() = Some(gpu);
         Ok(())
     }
 }
 
 /// Called after `unregister` drained the attribute's readers; releases the GPU.
 pub(crate) fn unregister_pstate() {
-    *BASE_PSTATE_GPU.lock() = None;
+    *PSTATE_GPU.lock() = None;
 }
 
 /// C callback for `gpu_base_pstate` show; the firmware's current floor, or 0.
 #[no_mangle]
 pub extern "C" fn asahi_gpu_base_pstate_get() -> u32 {
-    let gpu = BASE_PSTATE_GPU.lock().clone();
+    let gpu = PSTATE_GPU.lock().clone();
     gpu.and_then(|gpu| gpu.base_pstate()).unwrap_or(0)
 }
 
 /// C callback for `gpu_base_pstate` store; 0 or a negative errno.
 #[no_mangle]
 pub extern "C" fn asahi_gpu_base_pstate_set(pstate: u32) -> c_int {
-    let gpu = BASE_PSTATE_GPU.lock().clone();
+    let gpu = PSTATE_GPU.lock().clone();
     match gpu {
         Some(gpu) => match gpu.set_base_pstate(pstate) {
+            Ok(()) => 0,
+            Err(e) => e.to_errno(),
+        },
+        None => ENODEV.to_errno(),
+    }
+}
+
+/// C callback for `gpu_min_pstate` show; the firmware's current floor, or 0.
+#[no_mangle]
+pub extern "C" fn asahi_gpu_min_pstate_get() -> u32 {
+    let gpu = PSTATE_GPU.lock().clone();
+    gpu.and_then(|gpu| gpu.min_pstate()).unwrap_or(0)
+}
+
+/// C callback for `gpu_min_pstate` store; 0 or a negative errno.
+#[no_mangle]
+pub extern "C" fn asahi_gpu_min_pstate_set(pstate: u32) -> c_int {
+    let gpu = PSTATE_GPU.lock().clone();
+    match gpu {
+        Some(gpu) => match gpu.set_min_pstate(pstate) {
             Ok(()) => 0,
             Err(e) => e.to_errno(),
         },

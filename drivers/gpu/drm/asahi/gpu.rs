@@ -438,6 +438,19 @@ pub(crate) trait Gpu: Send + Sync {
     fn set_base_pstate(&self, _pstate: u32) -> Result {
         Err(EOPNOTSUPP)
     }
+    /// The (minimum, maximum) absolute pstate floor the live block accepts, or
+    /// (0, 0) when this backend cannot change it at runtime.
+    fn min_pstate_bounds(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    /// The firmware's current absolute pstate floor, if this backend exposes it.
+    fn min_pstate(&self) -> Option<u32> {
+        None
+    }
+    /// Write the firmware's absolute pstate floor into the live init-data block.
+    fn set_min_pstate(&self, _pstate: u32) -> Result {
+        Err(EOPNOTSUPP)
+    }
     /// Initialize the GPU.
     fn init(&self) -> Result;
     /// Return a reference to the global `SequenceIDs` instance.
@@ -1753,6 +1766,59 @@ impl Gpu for GpuManager::ver {
                     core::ptr::write_volatile(&mut (*raw).base_pstate_scaled_2, scaled);
                     core::ptr::write_volatile(&mut (*raw).base_pstate_scaled_3, scaled);
                     core::ptr::write_volatile(&mut (*raw).base_pstate_scaled_4, scaled);
+                    fence(Ordering::SeqCst);
+                }
+            });
+        Ok(())
+    }
+
+    fn min_pstate_bounds(&self) -> (u32, u32) {
+        (1, self.dyncfg.pwr.perf_max_pstate)
+    }
+
+    fn min_pstate(&self) -> Option<u32> {
+        let mut pstate = None;
+        self.initdata
+            .runtime_pointers
+            .hwdata_a
+            .with(|raw, _inner| {
+                // SAFETY: `raw` names the GPU-coherent HwDataA block the
+                // firmware polls; a volatile read returns the live value.
+                pstate = Some(unsafe { core::ptr::read_volatile(&raw.min_pstate_scaled) / 100 });
+            });
+        pstate
+    }
+
+    fn set_min_pstate(&self, pstate: u32) -> Result {
+        if pstate < 1 || pstate > self.dyncfg.pwr.perf_max_pstate {
+            return Err(EINVAL);
+        }
+        let scaled = pstate * 100;
+        // IEEE754 bits of `scaled` as f32, in integer arithmetic only: kernel
+        // code cannot emit FP instructions. Exact for `scaled` < 1 << 24,
+        // which covers every reachable pstate * 100.
+        let f32_bits = |n: u32| -> u32 {
+            if n == 0 {
+                return 0;
+            }
+            let e = 31 - n.leading_zeros();
+            ((e + 127) << 23) | ((n ^ (1 << e)) << (23 - e))
+        };
+        self.initdata
+            .runtime_pointers
+            .hwdata_a
+            .with(|raw, _inner| {
+                // SAFETY: `raw` names the GPU-coherent HwDataA block this GpuObject
+                // owns; the fields are naturally aligned u32s so volatile stores
+                // cannot tear, and the fence orders them before the firmware's
+                // next poll of the block.
+                unsafe {
+                    let raw = core::ptr::from_ref(raw).cast_mut();
+                    core::ptr::write_volatile(&mut (*raw).min_pstate_scaled, scaled);
+                    core::ptr::write_volatile(
+                        &mut (*raw).min_pstate_scaled_4,
+                        crate::float::F32::from_bits(f32_bits(scaled)),
+                    );
                     fence(Ordering::SeqCst);
                 }
             });
