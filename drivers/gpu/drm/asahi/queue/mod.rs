@@ -65,6 +65,12 @@ pub(crate) trait Queue: Send + Sync {
     /// previously bound context view. Other queues/errors use normal accounting.
     fn context_unbound_refusal(&self, _submission_id: u64) -> bool { false }
 
+    /// Opt this queue into asynchronous submission return (out-fences signal at retirement).
+    fn set_async_submit(&mut self) -> Result { Err(EINVAL) }
+
+    /// Wait for any accepted asynchronous submissions on this queue to retire.
+    fn drain(&mut self) {}
+
     fn submit(
         &mut self,
         id: u64,

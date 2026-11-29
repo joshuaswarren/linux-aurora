@@ -17,11 +17,12 @@
 //! `drm_driver.gem_prime_import` hook that stops foreign dma-bufs from
 //! becoming bare shmem objects which asahi ioctls then misread.
 
-use core::ops::Range;
-use core::sync::atomic::{fence, AtomicBool, Ordering};
-use kernel::{bindings, c_str, macros::vtable, new_mutex, prelude::*, static_lock_class,
+use core::ops::{Deref, Range};
+use core::ptr::NonNull;
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, Ordering};
+use kernel::{bindings, c_str, macros::vtable, new_condvar, new_mutex, new_work, prelude::*, static_lock_class,
     dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence, UserFence},
-    sync::{Arc, Mutex}, uapi, xarray};
+    sync::{Arc, CondVar, Mutex}, time::{Delta, Instant, Monotonic}, uapi, workqueue, xarray};
 use crate::{alloc, drm_gpu::{DrmGpu, DrmGpuParams}, file, g17_uapi,
     g18_address_map as va,
     g18_application::{self, G18ApplicationRefusal, G18RenderJobSink, G18RenderRetirement},
@@ -121,12 +122,15 @@ pub(crate) struct G18DrmConfig {
     /// feature unadvertised and refuses the flag, so Mesa keeps refusing
     /// draws whose programs need a thread-private frame.
     pub(crate) admit_graphics_scratch: bool,
+    /// Default queues to async submit when out_sync_count > 0 (`g18_async_submit`).
+    pub(crate) async_submit_default: bool,
 }
 
 pub(crate) struct G18DrmGpu {
     runtime: Arc<dyn G18DrmRuntime>,
     /// Serializes job-sink calls across every queue of this device.
     submit_lock: Arc<Mutex<()>>,
+    jobs: Arc<JobQueue>,
     config: G18DrmConfig,
     revision: u32,
     ids: gpu::SequenceIDs,
@@ -152,7 +156,38 @@ impl G18DrmGpu {
             None => G18_REVISION_B1,
         };
         let submit_lock = Arc::pin_init(new_mutex!(()), GFP_KERNEL)?;
-        Ok(Self { runtime, submit_lock, config, revision, ids: Default::default() })
+        let jobs = JobQueue::new()?;
+        Ok(Self { runtime, submit_lock, jobs, config, revision, ids: Default::default() })
+    }
+
+    pub(crate) fn jobs_handle(&self) -> Arc<JobQueue> {
+        self.jobs.clone()
+    }
+}
+
+impl Drop for G18DrmGpu {
+    fn drop(&mut self) {
+        self.jobs.shut_down();
+    }
+}
+
+/// Ensures the G18 async job worker is drained and destroyed before the
+/// firmware session stops during driver unbind / `rmmod asahi`.
+pub(crate) struct G18DrmShutdown {
+    jobs: Arc<JobQueue>,
+    owner: Arc<dyn crate::driver::G18Runtime>,
+}
+
+impl G18DrmShutdown {
+    pub(crate) fn new(jobs: Arc<JobQueue>, owner: Arc<dyn crate::driver::G18Runtime>) -> Self {
+        Self { jobs, owner }
+    }
+}
+
+impl crate::driver::G18Runtime for G18DrmShutdown {
+    fn shutdown(&self) {
+        self.jobs.shut_down();
+        self.owner.shutdown();
     }
 }
 
@@ -165,6 +200,7 @@ impl DrmGpu for G18DrmGpu {
     fn supports_vm_status(&self) -> bool { true }
     fn supports_g18_graphics_scratch(&self) -> bool { self.config.admit_graphics_scratch }
     fn supports_g18_native_tile_samples(&self) -> bool { true }
+    fn supports_async_submit(&self) -> bool { true }
     fn submission_error(&self) -> i32 { if self.is_crashed() { EIO.to_errno() } else { 0 } }
     fn update_globals(&self) {}
     fn params(&self) -> Result<DrmGpuParams> {
@@ -185,7 +221,7 @@ impl DrmGpu for G18DrmGpu {
             max_frequency_khz: 0,
             usc_generation: G18_USC_GENERATION,
             gpu_hal_generation: G18_UAPI_HAL_GENERATION,
-            max_commands_per_submission: 1,
+            max_commands_per_submission: file::MAX_COMMANDS_PER_SUBMISSION,
         })
     }
     fn user_range(&self) -> Result<Range<u64>> { Ok(mmu::UAT_PGSZ as u64..USER_END) }
@@ -212,6 +248,12 @@ impl DrmGpu for G18DrmGpu {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
             config: self.config, vm, window,
             fences: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
+            jobs: self.jobs.clone(),
+            failed: Arc::new(AtomicI32::new(0), GFP_KERNEL)?,
+            asynchronous: self.config.async_submit_default,
+            recent: [0; QUEUE_DEPTH],
+            next: 0,
+            last: 0,
         };
         Ok(KBox::new(queue, GFP_KERNEL)?)
     }
@@ -261,24 +303,329 @@ impl FenceOps for G18SubmissionFence {
 
 /// Keep the original sync vector: creating a second output list would add an
 /// allocation failure after userspace has already supplied its wait targets.
+/// Dropped unaccepted, it signals the fence with `result` and installs it.
 struct OutputPublication {
-    fence: UserFence<G18SubmissionFence>,
+    fence: Option<UserFence<G18SubmissionFence>>,
     syncs: KVec<file::SyncItem>,
     input_count: usize,
     result: Result,
 }
 
-impl Drop for OutputPublication {
-    fn drop(&mut self) {
-        if let Err(error) = self.result { self.fence.set_error(error); }
-        let fence = Fence::from_fence(&self.fence);
+impl OutputPublication {
+    fn install(&mut self) {
+        let Some(fence) = &self.fence else { return };
+        let fence = Fence::from_fence(fence);
         for mut sync in self.syncs.drain(self.input_count..) {
             if let Some(chain) = sync.chain_fence.take() {
                 sync.syncobj.add_point(chain, &fence, sync.timeline_value);
             } else { sync.syncobj.replace_fence(Some(&fence)); }
         }
-        self.fence.signal();
     }
+
+    fn input_fences(&self) -> Result<KVec<Fence>> {
+        let mut fences = KVec::new();
+        for sync in &self.syncs[..self.input_count] {
+            if let Some(fence) = &sync.fence {
+                fences.push(Fence::from_fence(fence), GFP_KERNEL)?;
+            }
+        }
+        Ok(fences)
+    }
+
+    fn accept(mut self) -> JobFence {
+        self.install();
+        JobFence { fence: self.fence.take(), result: Err(ECANCELED) }
+    }
+}
+
+impl Drop for OutputPublication {
+    fn drop(&mut self) {
+        let Some(fence) = &self.fence else { return };
+        if let Err(error) = self.result { fence.set_error(error); }
+        fence.signal();
+        self.install();
+    }
+}
+
+/// An accepted job's installed output fence. Signals, with `result`, on drop.
+struct JobFence {
+    fence: Option<UserFence<G18SubmissionFence>>,
+    result: Result,
+}
+
+impl Drop for JobFence {
+    fn drop(&mut self) {
+        let Some(fence) = &self.fence else { return };
+        if let Err(error) = self.result { fence.set_error(error); }
+        fence.signal();
+    }
+}
+
+/// Ordered workqueue with WQ_MEM_RECLAIM (required because jobs signal dma_fences
+/// that memory reclaim can wait on). Uses exported vmlinux helpers directly so
+/// asahi.ko stays drop-in compatible with the running 7.1.12 kernel.
+struct ReclaimWorkQueue(NonNull<bindings::workqueue_struct>);
+
+impl ReclaimWorkQueue {
+    fn new(name: &CStr) -> Result<Self> {
+        // SAFETY: `name` is a valid NUL-terminated string; C copies it.
+        let ptr = unsafe {
+            bindings::alloc_ordered_workqueue(name.as_char_ptr(), bindings::wq_flags_WQ_MEM_RECLAIM)
+        };
+        Ok(Self(NonNull::new(ptr).ok_or(ENOMEM)?))
+    }
+}
+
+impl Deref for ReclaimWorkQueue {
+    type Target = workqueue::Queue;
+    fn deref(&self) -> &workqueue::Queue {
+        // SAFETY: pointer is valid for the lifetime of Self.
+        unsafe { workqueue::Queue::from_raw(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for ReclaimWorkQueue {
+    fn drop(&mut self) {
+        // SAFETY: pointer is valid by invariant; destroy_workqueue drains first.
+        unsafe { bindings::destroy_workqueue(self.0.as_ptr()) };
+    }
+}
+
+// SAFETY: Linux workqueues are thread-safe.
+unsafe impl Send for ReclaimWorkQueue {}
+// SAFETY: Linux workqueues are thread-safe.
+unsafe impl Sync for ReclaimWorkQueue {}
+
+const QUEUE_DEPTH: usize = 32;
+const DEVICE_DEPTH: usize = 256;
+const FAILURE_REPORT_INTERVAL: Delta = Delta::from_millis(1000);
+
+struct G18Job {
+    runtime: Arc<dyn G18DrmRuntime>,
+    submit_lock: Arc<Mutex<()>>,
+    vm: mmu::Vm,
+    vm_job: Option<mmu::VmJobGuard>,
+    commands: KVec<Admitted>,
+    result: Option<Arc<AtomicI32>>,
+    inputs: KVec<Fence>,
+    fence: JobFence,
+    queue_failed: Arc<AtomicI32>,
+    submission: u64,
+    pid: i32,
+}
+
+impl G18Job {
+    fn run(mut job: KBox<Self>, jobs: &JobQueue) {
+        let result = job.execute();
+        // Release VM job pins before signalling the output fence.
+        job.vm_job = None;
+        match (&job.result, result) {
+            (Some(slot), result) =>
+                slot.store(result.err().map_or(0, |error| error.to_errno()), Ordering::Release),
+            (None, Err(error)) => {
+                if let Some(unreported) = jobs.failure_report() {
+                    if unreported > 0 {
+                        pr_warn!("G18: {} more failed jobs not reported\n", unreported);
+                    }
+                    pr_warn!("G18 job failed: submission {} pid {}: {:?}\n",
+                        job.submission, job.pid, error);
+                }
+                let _ = job.queue_failed.compare_exchange(0, error.to_errno(),
+                    Ordering::AcqRel, Ordering::Acquire);
+            }
+            (None, Ok(())) => {}
+        }
+        job.fence.result = result;
+    }
+
+    fn execute(&mut self) -> Result {
+        for fence in &self.inputs {
+            // SAFETY: input fence is strongly held for the call.
+            let status = unsafe { asahi_g18_fence_error(fence.raw()) };
+            if status < 0 { return Err(Error::from_errno(status)); }
+        }
+        let _serialized = self.submit_lock.lock();
+        if self.vm.status().get() != 0 { return Err(EIO); }
+        if self.runtime.is_crashed() { return Err(ENODEV); }
+        if self.commands.is_empty() {
+            pr_debug!("G18_SYNC_ONLY inputs={}\n", self.inputs.len());
+            return Ok(());
+        }
+        for command in self.commands.drain_all() {
+            if self.vm.status().get() != 0 { return Err(EIO); }
+            if self.runtime.is_crashed() { return Err(ENODEV); }
+            let t0 = counter_ticks();
+            match command {
+                Admitted::Render(render, slots) => {
+                    let retired = self.runtime.submit_render(&self.vm, &render)?;
+                    let t1 = counter_ticks();
+                    publish_timestamps(&slots, &retired.stage_ticks.unwrap_or([t0, t1, t0, t1]))?;
+                }
+                Admitted::Compute(command, slots) => {
+                    let retired = self.runtime.submit_compute(&self.vm, &command)?;
+                    let t1 = counter_ticks();
+                    let [start, _, _, end] = retired.stage_ticks.unwrap_or([t0, t1, t0, t1]);
+                    publish_timestamps(&slots, &[start, end])?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[pin_data]
+pub(crate) struct JobQueue {
+    #[pin]
+    state: Mutex<JobQueueState>,
+    #[pin]
+    retired: CondVar,
+    #[pin]
+    work: workqueue::Work<JobQueue>,
+}
+
+workqueue::impl_has_work! {
+    impl HasWork<Self> for JobQueue { self.work }
+}
+
+impl workqueue::WorkItem for JobQueue {
+    type Pointer = Arc<JobQueue>;
+
+    fn run(this: Arc<JobQueue>) {
+        this.drain();
+    }
+}
+
+struct JobQueueState {
+    pending: KVec<KBox<G18Job>>,
+    running: bool,
+    submitted: u64,
+    completed: u64,
+    reserved: usize,
+    workers: Option<ReclaimWorkQueue>,
+    reported: Option<Instant<Monotonic>>,
+    unreported: u32,
+}
+
+impl JobQueue {
+    fn new() -> Result<Arc<Self>> {
+        let workers = ReclaimWorkQueue::new(c_str!("aurora_g18_jobs"))?;
+        let pending = KVec::with_capacity(DEVICE_DEPTH, GFP_KERNEL)?;
+        Arc::pin_init(pin_init!(Self {
+            state <- new_mutex!(JobQueueState {
+                pending, running: false, submitted: 0, completed: 0,
+                reserved: 0, workers: Some(workers), reported: None, unreported: 0,
+            }, "G18 jobs"),
+            retired <- new_condvar!("G18 job retired"),
+            work <- new_work!("G18 job worker"),
+        }), GFP_KERNEL)
+    }
+
+    fn push(self: &Arc<Self>, room: Room, publication: OutputPublication,
+        job: impl FnOnce(JobFence) -> KBox<G18Job>)
+        -> core::result::Result<u64, (OutputPublication, Error)> {
+        let mut state = self.state.lock();
+        let Some(workers) = state.workers.as_ref() else { return Err((publication, ENODEV)) };
+        if state.pending.len() >= state.pending.capacity() { return Err((publication, ENOMEM)); }
+        if !state.running {
+            let _ = workers.enqueue(self.clone());
+            state.running = true;
+        }
+        let job = job(publication.accept());
+        let _ = state.pending.push_within_capacity(job);
+        room.consume(&mut state);
+        state.submitted += 1;
+        Ok(state.submitted)
+    }
+
+    fn drain(&self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock();
+                match state.pending.remove(0) {
+                    Ok(job) => job,
+                    Err(_) => { state.running = false; return; }
+                }
+            };
+            G18Job::run(job, self);
+            self.state.lock().completed += 1;
+            self.retired.notify_all();
+        }
+    }
+
+    fn wait_room(self: &Arc<Self>) -> Result<Room> {
+        let mut state = self.state.lock();
+        while state.pending.len() + state.reserved >= DEVICE_DEPTH {
+            if self.retired.wait_interruptible(&mut state) { return Err(ERESTARTSYS); }
+        }
+        state.reserved += 1;
+        Ok(Room(Some(self.clone())))
+    }
+
+    fn failure_report(&self) -> Option<u32> {
+        let mut state = self.state.lock();
+        let recent = state.reported.as_ref()
+            .is_some_and(|last| last.elapsed() < FAILURE_REPORT_INTERVAL);
+        if recent {
+            state.unreported = state.unreported.saturating_add(1);
+            return None;
+        }
+        state.reported = Some(Instant::now());
+        Some(core::mem::take(&mut state.unreported))
+    }
+
+    pub(crate) fn shut_down(&self) {
+        let workers = self.state.lock().workers.take();
+        drop(workers);
+    }
+
+    fn wait(&self, seq: u64, interruptible: bool) -> Result {
+        let mut state = self.state.lock();
+        while state.completed < seq {
+            if !interruptible {
+                self.retired.wait(&mut state);
+            } else if self.retired.wait_interruptible(&mut state) {
+                return Err(ERESTARTSYS);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Room(Option<Arc<JobQueue>>);
+
+impl Room {
+    fn consume(mut self, state: &mut JobQueueState) {
+        state.reserved -= 1;
+        self.0 = None;
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Some(jobs) = self.0.take() {
+            jobs.state.lock().reserved -= 1;
+            jobs.retired.notify_all();
+        }
+    }
+}
+
+extern "C" {
+    fn asahi_g18_wait_foreign_fences(head: *mut bindings::dma_fence,
+        own: *const bindings::dma_fence_ops) -> i32;
+    fn asahi_g18_fence_error(head: *mut bindings::dma_fence) -> i32;
+}
+
+fn wait_foreign_inputs(ours: &UserFence<G18SubmissionFence>, inputs: &[file::SyncItem])
+    -> Result {
+    // SAFETY: `ours` is strongly held and not yet signalled; ops pointer is only compared.
+    let own = unsafe { (*ours.raw()).ops };
+    for sync in inputs {
+        let Some(fence) = &sync.fence else { continue };
+        // SAFETY: input fence is strongly held for the call.
+        let error = unsafe { asahi_g18_wait_foreign_fences(fence.raw(), own) };
+        if error != 0 { return Err(Error::from_errno(error)); }
+    }
+    Ok(())
 }
 
 struct UserAddressSpace<'a> { vm: &'a mmu::Vm }
@@ -355,80 +702,97 @@ struct G18Queue {
     vm: mmu::Vm,
     window: g17_uapi::QueueUscWindow,
     fences: FenceContexts,
+    jobs: Arc<JobQueue>,
+    failed: Arc<AtomicI32>,
+    asynchronous: bool,
+    recent: [u64; QUEUE_DEPTH],
+    next: usize,
+    last: u64,
 }
 
 impl queue::Queue for G18Queue {
-    fn submit(&mut self, _submission_id: u64, syncs: KVec<file::SyncItem>,
+    fn set_async_submit(&mut self) -> Result {
+        self.asynchronous = true;
+        Ok(())
+    }
+
+    fn submit(&mut self, submission_id: u64, syncs: KVec<file::SyncItem>,
         in_sync_count: usize, cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>) -> Result {
         if in_sync_count > syncs.len() { return Err(EINVAL); }
-        let fence = self.fences.new_fence(0, G18SubmissionFence)?.into();
+        self.jobs.wait(self.recent[self.next], true)?;
+        let fence: UserFence<G18SubmissionFence> =
+            self.fences.new_fence(0, G18SubmissionFence)?.into();
+        wait_foreign_inputs(&fence, &syncs[..in_sync_count])?;
+        let room = self.jobs.wait_room()?;
+        let synchronous = !self.asynchronous || syncs.len() == in_sync_count;
         let mut publication = OutputPublication {
-            fence, syncs, input_count: in_sync_count, result: Err(ECANCELED),
+            fence: Some(fence), syncs, input_count: in_sync_count, result: Err(ECANCELED),
         };
-        let result = self.submit_one(&publication.syncs[..in_sync_count], cmdbuf_raw, objects);
-        // The runtime records and quarantines a failed published VM before
-        // this output fence is installed/signalled by the publication guard.
-        publication.result = result;
-        result
+        let accepted = (|| {
+            let slot = KBox::<G18Job>::new_uninit(GFP_KERNEL)?;
+            let result = if synchronous {
+                Some(Arc::new(AtomicI32::new(0), GFP_KERNEL)?)
+            } else {
+                None
+            };
+            let inputs = publication.input_fences()?;
+            let (vm_job, commands) = self.prepare(cmdbuf_raw, objects)?;
+            Ok((slot, result, inputs, vm_job, commands))
+        })();
+        let (slot, result, inputs, vm_job, commands) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                drop(room);
+                publication.result = Err(error);
+                self.jobs.wait(self.last, false)?;
+                return Err(error);
+            }
+        };
+        let pid = kernel::current!().pid();
+        let job = |fence| slot.write(G18Job {
+            runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
+            vm: self.vm.clone(), vm_job, commands, result: result.clone(), inputs,
+            fence, queue_failed: self.failed.clone(),
+            submission: submission_id, pid,
+        });
+        let seq = match self.jobs.push(room, publication, job) {
+            Ok(seq) => seq,
+            Err((mut publication, error)) => {
+                publication.result = Err(error);
+                self.jobs.wait(self.last, false)?;
+                return Err(error);
+            }
+        };
+        self.recent[self.next] = seq;
+        self.next = (self.next + 1) % QUEUE_DEPTH;
+        self.last = seq;
+        let Some(result) = result else { return Ok(()) };
+        self.jobs.wait(seq, false)?;
+        match result.load(Ordering::Acquire) {
+            0 => Ok(()),
+            errno => Err(Error::from_errno(errno)),
+        }
+    }
+
+    fn drain(&mut self) {
+        let _ = self.jobs.wait(self.last, false);
     }
 }
 
 impl G18Queue {
-    fn submit_one(&self, inputs: &[file::SyncItem], cmdbuf_raw: &[u8],
-        objects: Pin<&xarray::XArray<KBox<file::Object>>>) -> Result {
+    fn prepare(&self, cmdbuf_raw: &[u8], objects: Pin<&xarray::XArray<KBox<file::Object>>>)
+        -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>)> {
+        match self.failed.swap(0, Ordering::AcqRel) {
+            0 => {}
+            errno => return Err(Error::from_errno(errno)),
+        }
         if self.vm.status().get() != 0 { return Err(EIO); }
         if self.runtime.is_crashed() { return Err(ENODEV); }
-        // Wait outside the submission lock; another client may own the job
-        // whose fence satisfies this submission's dependency.
-        for sync in inputs {
-            if let Some(fence) = &sync.fence {
-                // SAFETY: both calls borrow the strongly held input fence.
-                let waited = unsafe { bindings::dma_fence_wait_timeout(
-                    fence.raw(), true, kernel::task::MAX_SCHEDULE_TIMEOUT) };
-                if waited < 0 { return Err(Error::from_errno(waited as i32)); }
-                if waited == 0 { return Err(ETIMEDOUT); }
-                let status = unsafe { bindings::dma_fence_get_status(fence.raw()) };
-                if status < 0 { return Err(Error::from_errno(status)); }
-            }
-        }
-        // An empty command buffer is a synchronization-only submission. Input
-        // fences have completed above; the normal publication guard installs
-        // and signals its output fence, preserving timeline chaining. Never
-        // manufacture a hardware job or relax hardware retirement checks.
-        if cmdbuf_raw.is_empty() {
-            let _serialized = self.submit_lock.lock();
-            if self.vm.status().get() != 0 { return Err(EIO); }
-            if self.runtime.is_crashed() { return Err(ENODEV); }
-            pr_info!("G18_SYNC_ONLY inputs={}\n", inputs.len());
-            return Ok(());
-        }
-        let _vm_job = self.vm.retain_t8140_job()?;
-        // Parsing and translation frames end here, before the job runs its
-        // own register builders on this stack.
+        if cmdbuf_raw.is_empty() { return Ok((None, KVec::new())); }
+        let vm_job = self.vm.retain_t8140_job()?;
         let admitted = self.admit(cmdbuf_raw, objects)?;
-        let _serialized = self.submit_lock.lock();
-        // Commands run in submission order and each retires before the next
-        // starts, so every barrier (an earlier command of this submission, or
-        // any earlier submission) has completed when its waiter begins.
-        for command in admitted {
-            if self.runtime.is_crashed() { return Err(ENODEV); }
-            let t0 = counter_ticks();
-            match command {
-                Admitted::Render(render, slots) => {
-                    let retired = self.runtime.submit_render(&self.vm, &render)?;
-                    let t1 = counter_ticks();
-                    publish_timestamps(&slots, &retired.stage_ticks.unwrap_or([t0, t1, t0, t1]))?;
-                }
-                Admitted::Compute(command, slots) => {
-                    let retired = self.runtime.submit_compute(&self.vm, &command)?;
-                    let t1 = counter_ticks();
-                    let [start, _, _, end] = retired.stage_ticks.unwrap_or([t0, t1, t0, t1]);
-                    publish_timestamps(&slots, &[start, end])?;
-                }
-            }
-        }
-        Ok(())
+        Ok((Some(vm_job), admitted))
     }
 
     /// Parse every hardware command of a submission, apply the G18 admission
