@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //! Application compute submission on the retained firmware session.
 use super::*;
+use crate::g18::buffer::pool::G18UmaPoolBinding;
+use crate::g18::queue::probe::G18PoolBinding;
+
+/// How long the driver waits for the firmware's echo of a new pool
+/// generation before it calls the binding divergent.
+const POOL_BINDING_SETTLE_US: i64 = 2000;
+/// Poll interval while waiting for that echo.
+const POOL_BINDING_POLL_US: i64 = 50;
+
+/// Re-poll the pool status for a bounded time while the firmware's echo of
+/// the new generation is one behind, then report the final state.
+fn settle_pool_binding(probe: &mut G18QueueProbe, binding: G18UmaPoolBinding,
+    context: u32) -> G18PoolBinding {
+    let started = Instant::<Monotonic>::now();
+    let mut state = G18QueueProbe::pool_binding_state(probe.pool_status(), binding, context);
+    if !matches!(state, G18PoolBinding::GenerationTrailing) { return state; }
+    while started.elapsed().as_micros_ceil() < POOL_BINDING_SETTLE_US {
+        fsleep(Delta::from_micros(POOL_BINDING_POLL_US));
+        state = G18QueueProbe::pool_binding_state(probe.pool_status(), binding, context);
+        if !matches!(state, G18PoolBinding::GenerationTrailing) { break; }
+    }
+    state
+}
 
 impl G18Session {
     #[inline(never)]
@@ -93,12 +116,9 @@ impl G18Session {
         let kicked = Instant::<Monotonic>::now();
         let mut first = [0i64; 8];
         let mut gpu_ticks = 0u64;
-        let mut pool_pending_reported = false;
         let end = self.wait_job("application compute completion", |session, ms, recovered, report| {
             let inner = session.queue_probe.as_mut().ok_or(EIO)?.counters()?;
-            let pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
-            let pool_bound = G18QueueProbe::pool_bound_for_context(
-                pool_words, pool, command.context_id);
+            let mut pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
             let memory = session.memory.as_mut().ok_or(EIO)?;
             let outer = memory.compute_outer_counters()?;
             let completed = memory.compute().completion_snapshot()?;
@@ -114,20 +134,33 @@ impl G18Session {
                 && completed.timestamps[0] != 0
                 && completed.timestamps[1] >= completed.timestamps[0]
                 && masks[0] & (1 << QUEUE_ID) != 0;
+            // The dispatch is done, so the pool binding must be visible now.
+            // The firmware's echo of the new generation can lag it, so
+            // re-poll for a bounded time before calling the binding
+            // divergent. A binding that is still not there retires the job
+            // with an error: the owners are never kept forever.
+            let mut pool_bound = false;
+            if consumed && finished {
+                let state = settle_pool_binding(
+                    session.queue_probe.as_mut().ok_or(EIO)?, pool, command.context_id);
+                pool_words = session.queue_probe.as_ref().ok_or(EIO)?.pool_status();
+                pool_bound = matches!(state, G18PoolBinding::Bound);
+                if !pool_bound {
+                    dev_err!(session.device(),
+                        "G18_APP_COMPUTE_POOL_DIVERGED generation={} binding={:?} observed={:x?} state={:?}; job retired with an error\n",
+                        generation, pool, pool_words, state);
+                    session.queue_probe.as_mut().ok_or(EIO)?
+                        .retire_application_compute(generation)?;
+                    session.memory.as_mut().ok_or(EIO)?
+                        .retire_recovered_application_compute(generation)?;
+                    return Err(EIO.into());
+                }
+            }
             recovery::note_phases(&mut first, &kicked, &[outer == [outer_after; 3], inner == [inner_after; 3],
                 scheduler.submitted == generation, scheduler.completed == generation, scheduler.linked == 0,
                 completed.stamps[0] == expected_stamp, masks[0] & (1 << QUEUE_ID) != 0, pool_bound]);
             if finished {
                 gpu_ticks = completed.timestamps[1] - completed.timestamps[0];
-            }
-            // Queue/stamp completion can precede an observable pool-table
-            // update. Keep both owners until the full binding is visible,
-            // within the same bounded wait as command retirement.
-            if consumed && finished && !pool_bound && !pool_pending_reported {
-                dev_info!(session.device(),
-                    "G18_APP_COMPUTE_POOL_PENDING generation={} binding={:?} observed={:x?}; owners retained\n",
-                    generation, pool, pool_words);
-                pool_pending_reported = true;
             }
             if report {
                 dev_info!(session.device(),
@@ -140,11 +173,17 @@ impl G18Session {
         let recovery = match end {
             JobEnd::Retired => match self.poll_faults("application compute retired")? {
                 None => {
+                    let state = settle_pool_binding(
+                        self.queue_probe.as_mut().ok_or(EIO)?, pool, command.context_id);
                     let observed = self.queue_probe.as_ref().ok_or(EIO)?.pool_status();
-                    if !G18QueueProbe::pool_bound_for_context(observed, pool, command.context_id) {
+                    if !matches!(state, G18PoolBinding::Bound) {
                         dev_err!(self.device(),
-                            "G18_COMPUTE_POOL_VERIFY_FAILED compute={} binding={:?} observed={:x?}; both owners retained\n",
-                            generation, pool, observed);
+                            "G18_COMPUTE_POOL_VERIFY_FAILED compute={} binding={:?} observed={:x?} state={:?}; job retired with an error\n",
+                            generation, pool, observed, state);
+                        self.queue_probe.as_mut().ok_or(EIO)?
+                            .retire_application_compute(generation)?;
+                        self.memory.as_mut().ok_or(EIO)?
+                            .retire_recovered_application_compute(generation)?;
                         return Err(EIO.into());
                     }
                     if pool.generation != previous_pool.generation {

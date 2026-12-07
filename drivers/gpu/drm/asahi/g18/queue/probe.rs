@@ -100,6 +100,18 @@ pub(crate) struct G18QueueProbe {
     pool_slot: u32,
 }
 
+/// The pool binding proof, split so a caller can act on a near-miss.
+///
+/// `GenerationTrailing` is the firmware's echo of the new generation not
+/// being written yet: every other word matches and only the generation word
+/// is one behind. Any other difference is a real divergence.
+#[derive(Debug)]
+pub(crate) enum G18PoolBinding {
+    Bound,
+    GenerationTrailing,
+    Diverged,
+}
+
 fn put32(out: &mut [u8], offset: usize, value: u32) {
     out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -287,9 +299,26 @@ impl G18QueueProbe {
 
     pub(crate) fn pool_bound_for_context(status: [u64; 9], binding: G18UmaPoolBinding,
         context: u32) -> bool {
-        (3..64).contains(&context)
-            && status == [binding.state, binding.generation, (2u64 << 32) | u64::from(context),
-                   1u64 << QUEUE_ID, 0, 1, 0, 0, 1u64 << binding.slot]
+        matches!(Self::pool_binding_state(status, binding, context), G18PoolBinding::Bound)
+    }
+
+    /// The pool binding proof as a state, so a caller can re-poll while the
+    /// firmware's echo of the new generation is one behind.
+    pub(crate) fn pool_binding_state(status: [u64; 9], binding: G18UmaPoolBinding,
+        context: u32) -> G18PoolBinding {
+        if !(3..64).contains(&context) { return G18PoolBinding::Diverged; }
+        let mut expect = [binding.state, binding.generation,
+            (2u64 << 32) | u64::from(context), 1u64 << QUEUE_ID, 0, 1, 0, 0,
+            1u64 << binding.slot];
+        if status == expect { return G18PoolBinding::Bound; }
+        // Only the generation word trails by one: the firmware has not written
+        // the new generation yet. Everything else matching is what makes this
+        // a near-miss rather than a divergence.
+        if let Some(previous) = binding.generation.checked_sub(1) {
+            expect[1] = previous;
+            if status == expect { return G18PoolBinding::GenerationTrailing; }
+        }
+        G18PoolBinding::Diverged
     }
 
     /// Store an unpublished SKSM entry and its three inner commands. The
