@@ -71,7 +71,7 @@ extern "C" {
 #define DRM_ANE_H16_EXEC	0x08
 #define DRM_ANE_H16_EXPORT_DMABUF	0x09
 #define DRM_ANE_H16_EXEC_SYNC	0x0a
-#define DRM_ANE_SUBMIT_BATCH	0x0b
+#define DRM_ANE_SUBMIT_BATCH	0x0c
 
 /* ABI version 3: host-built program sections that H16_LOAD places */
 #define DRM_ANE_H16_SECTION_GENERIC		1
