@@ -749,21 +749,46 @@ VISIBLE_IF_KUNIT int ane_submit_check_sizes(const struct drm_ane_submit *args,
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_submit_check_sizes);
 
-static int ane_submit_locked(struct drm_device *drm,
-			     const struct drm_ane_submit *args,
-			     struct drm_file *file)
+/* One submit's live state across prep/kick/wait: the request descriptor,
+ * the GEM lookup references (held until completion is confirmed so a
+ * concurrent BO_FREE cannot unmap a buffer the engine reads), and the
+ * job's DART set for ane_dart_confine(). */
+struct ane_submit_ctx {
+	struct ane_request req;
+	struct drm_gem_object *gem[DRM_ANE_TILE_COUNT];
+	struct drm_gem_object *btsp;
+	struct ane_bo *job[DRM_ANE_TILE_COUNT + 1];
+	int njob;
+	u64 stats_idx;
+};
+
+static void ane_submit_ctx_put(struct ane_submit_ctx *ctx)
+{
+	drm_gem_object_put(ctx->btsp);
+	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++) {
+		if (ctx->gem[bdx])
+			drm_gem_object_put(ctx->gem[bdx]);
+	}
+}
+
+/* Validate args, look up the GEM references and build the request; the
+ * engine_lock-held half checks the device and takes the DART set and the
+ * performance reference. The caller enqueues, kicks and waits. */
+static int ane_submit_prep_locked(struct drm_device *drm,
+				  const struct drm_ane_submit *args,
+				  struct drm_file *file,
+				  struct ane_submit_ctx *ctx)
 {
 	struct ane_device *ane = drm->dev_private;
-	struct drm_gem_object *gem[DRM_ANE_TILE_COUNT] = { 0 };
-	struct drm_gem_object *btsp = NULL;
-	struct ane_bo *job[DRM_ANE_TILE_COUNT + 1];
+	struct ane_request *req;
 	struct ane_bo *bo;
-	struct ane_request req;
-	u64 stats_idx = 0;
-	int njob = 0;
 	int err;
 
-	memset(&req, 0, sizeof(req));
+	/* The batch path reuses a ctx across jobs: a full reset keeps a
+	 * failed prep's ctx_put from dropping the previous job's stale
+	 * pointers a second time. */
+	memset(ctx, 0, sizeof(*ctx));
+	req = &ctx->req;
 
 	if (args->pad || !args->tsk_size || !args->td_count ||
 	    args->td_count > 0xffff || args->td_size < 4 ||
@@ -779,10 +804,10 @@ static int ane_submit_locked(struct drm_device *drm,
 		return -ECANCELED;
 	}
 
-	req.qid = 4;
-	req.nid = DRM_ANE_FIFO_NID;
-	req.td_size = args->td_size;
-	req.td_count = args->td_count;
+	req->qid = 4;
+	req->nid = DRM_ANE_FIFO_NID;
+	req->td_size = args->td_size;
+	req->td_count = args->td_count;
 
 	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++) {
 		if (!args->handles[bdx])
@@ -792,12 +817,12 @@ static int ane_submit_locked(struct drm_device *drm,
 			err = -EINVAL;
 			goto put;
 		}
-		gem[bdx] = &bo->base;
+		ctx->gem[bdx] = &bo->base;
 		if (!bo->iova) {
 			err = -EINVAL;
 			goto put;
 		}
-		req.bar[bdx] = lower_32_bits(bo->iova);
+		req->bar[bdx] = lower_32_bits(bo->iova);
 	}
 
 	/*
@@ -805,83 +830,99 @@ static int ane_submit_locked(struct drm_device *drm,
 	 * access. Since this isn't page aligned, we represent the two as one
 	 * buffer and calculate the delimiter (where the weights would start).
 	 */
-	req.bar[KRN_BUF_BDX] = req.bar[CMD_BUF_BDX] +
-			       round_up(args->tsk_size, DRM_ANE_CMD_GRAN);
+	req->bar[KRN_BUF_BDX] = req->bar[CMD_BUF_BDX] +
+				round_up(args->tsk_size, DRM_ANE_CMD_GRAN);
 
 	bo = bo_lookup(file, args->btsp_handle);
 	if (!bo) {
 		err = -EINVAL;
 		goto put;
 	}
-	btsp = &bo->base;
+	ctx->btsp = &bo->base;
 	if (!bo->iova) {
 		err = -EINVAL;
 		goto put;
 	}
-	err = ane_submit_check_sizes(args, gem[CMD_BUF_BDX]->size, btsp->size);
+	err = ane_submit_check_sizes(args, ctx->gem[CMD_BUF_BDX]->size,
+				     ctx->btsp->size);
 	if (err)
 		goto put;
-	req.btsp_iova = lower_32_bits(bo->iova);
+	req->btsp_iova = lower_32_bits(bo->iova);
 
-	/*
-	 * Lookup references are held across the synchronous execute and
-	 * dropped only after ane_tm_execute() confirmed completion, so a
-	 * concurrent BO_FREE cannot unmap a buffer the engine reads. The
-	 * same references are the job's DART set (ane_dart_confine()).
-	 */
 	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++)
-		if (gem[bdx])
-			job[njob++] = to_bo(gem[bdx]);
-	job[njob++] = to_bo(btsp);
+		if (ctx->gem[bdx])
+			ctx->job[ctx->njob++] = to_bo(ctx->gem[bdx]);
+	ctx->job[ctx->njob++] = to_bo(ctx->btsp);
 
 	lockdep_assert_held(&ane->engine_lock);
 	if (ane->removed) {
 		err = -ENODEV;
-		goto unlock;
+		goto put;
 	}
 	if (atomic_read(&ane->wedged)) {
 		dev_err_ratelimited(ane->dev, "wedged: refusing submit\n");
 		err = -ECANCELED;
-		goto unlock;
+		goto put;
 	}
 
-	err = ane_dart_confine(ane, job, njob);
+	err = ane_dart_confine(ane, ctx->job, ctx->njob);
 	if (err) {
 		dev_err_ratelimited(ane->dev, "job buffers not mapped: %d\n", err);
-		goto unlock;
+		goto put;
 	}
 
 	err = ane_perf_begin(ane);
 	if (err) {
 		dev_err_ratelimited(ane->dev, "performance request failed: %d\n", err);
 		ane_perf_end(ane);
-		goto unlock;
+		goto put;
 	}
-	err = ane_tm_enqueue(ane, &req);
-	if (err < 0) {
-		ane_perf_end(ane);
-		goto unlock;
-	}
+	return 0;
 
-	if (ane->stats_slots)
-		stats_idx = ane_stats_begin(&ane->stats_ctrs, &ane->stats_ring,
-					    ktime_get_ns(), req.td_count);
+put:
+	ane_submit_ctx_put(ctx);
+	return err;
+}
 
-	err = ane_tm_execute(ane, &req);
+/* Finish a submitted job: performance reference, stats slot and the GEM
+ * lookup references (safe to drop once its completion was confirmed --
+ * the handles in the file keep the objects alive regardless). */
+static void ane_submit_finish(struct ane_device *ane,
+			      struct ane_submit_ctx *ctx, int err)
+{
 	ane_perf_end(ane);
-
 	if (ane->stats_slots)
 		ane_stats_complete(&ane->stats_ctrs, &ane->stats_ring,
-				   stats_idx, ktime_get_ns(),
+				   ctx->stats_idx, ktime_get_ns(),
 				   err ? (u32)err : 0, ane_last_tmst);
+	ane_submit_ctx_put(ctx);
+}
 
-unlock:
-put:
-	drm_gem_object_put(btsp);
-	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++) {
-		if (gem[bdx])
-			drm_gem_object_put(gem[bdx]);
+static int ane_submit_locked(struct drm_device *drm,
+			     const struct drm_ane_submit *args,
+			     struct drm_file *file)
+{
+	struct ane_device *ane = drm->dev_private;
+	struct ane_submit_ctx ctx = { .btsp = NULL };
+	int err;
+
+	err = ane_submit_prep_locked(drm, args, file, &ctx);
+	if (err)
+		return err;
+
+	err = ane_tm_enqueue(ane, &ctx.req, 0);
+	if (err < 0) {
+		ane_submit_finish(ane, &ctx, err);
+		return err;
 	}
+
+	if (ane->stats_slots)
+		ctx.stats_idx = ane_stats_begin(&ane->stats_ctrs,
+						&ane->stats_ring, ktime_get_ns(),
+						ctx.req.td_count);
+
+	err = ane_tm_execute(ane, &ctx.req);
+	ane_submit_finish(ane, &ctx, err);
 	return err;
 }
 
@@ -899,12 +940,15 @@ static int ane_submit(struct drm_device *drm, void *data,
 
 /*
  * DRM_IOCTL_ANE_SUBMIT_BATCH: run a user array of submits back to back
- * under one engine_lock hold. Each job still validates its own buffers
- * and waits for its own completion; a failed job stops the batch and
- * returns its error with the jobs before it already completed. The win
- * is the removed per-ioctl churn: one syscall, one engine acquisition,
- * and no idle window between a job's completion poll exiting and the
- * next job's TQ write/doorbell.
+ * under one engine_lock hold, pipelined over the task queue's two
+ * descriptor slots. Job i is enqueued and doorbelled into slot i&1 while
+ * job i-1 may still be executing, so the task manager rolls straight into
+ * the next descriptor -- the ~40us per-program serial floor (enqueue +
+ * doorbell + completion poll between ioctls) overlaps instead of
+ * serializing. A job's GEM references stay held until its own completion
+ * events are seen; the completion contract is unchanged: every job that
+ * kicked completes before the ioctl returns, and a failed job stops the
+ * batch with the jobs before it already completed.
  */
 static int ane_submit_batch(struct drm_device *drm, void *data,
 			    struct drm_file *file)
@@ -913,24 +957,62 @@ static int ane_submit_batch(struct drm_device *drm, void *data,
 	struct drm_ane_submit_batch *args = data;
 	const struct drm_ane_submit __user *jobs =
 		u64_to_user_ptr(args->submits_ptr);
+	struct ane_submit_ctx ctx[2];
 	struct drm_ane_submit job;
-	u32 i;
+	u32 ev[2] = { 0, 0 };
+	u32 i, kicked = 0, waited = 0;
 	int err = 0;
 
 	if (!args->count || args->count > DRM_ANE_SUBMIT_BATCH_MAX ||
 	    args->flags)
 		return -EINVAL;
 
+	memset(ctx, 0, sizeof(ctx));
 	mutex_lock(&ane->engine_lock);
+	ane_dart_mask(ane);
 	for (i = 0; i < args->count; i++) {
+		int slot = i & 1;
+
 		if (copy_from_user(&job, jobs + i, sizeof(job))) {
 			err = -EFAULT;
 			break;
 		}
-		err = ane_submit_locked(drm, &job, file);
+		err = ane_submit_prep_locked(drm, &job, file, &ctx[slot]);
+		if (err)
+			break;
+		if (ane->stats_slots)
+			ctx[slot].stats_idx =
+				ane_stats_begin(&ane->stats_ctrs,
+						&ane->stats_ring, ktime_get_ns(),
+						ctx[slot].req.td_count);
+		err = ane_tm_kick(ane, &ctx[slot].req, slot, ev);
+		if (err) {
+			ane_submit_finish(ane, &ctx[slot], err);
+			break;
+		}
+		kicked++;
+		if (i == 0)
+			continue;
+		/* Job i-1 may still be executing while job i is staged:
+		 * wait only for its completion events, not engine idle. */
+		err = ane_tm_wait_pipe(ane, &ctx[(i - 1) & 1].req, ev, i,
+				       (i - 1) & 1, false);
+		ane_submit_finish(ane, &ctx[(i - 1) & 1], err);
+		waited++;
 		if (err)
 			break;
 	}
+	if (!err && kicked > waited) {
+		struct ane_submit_ctx *last = &ctx[(kicked - 1) & 1];
+		/* The batch tail: events AND engine idle, then hand the
+		 * queue back the way a completed submit does. */
+		err = ane_tm_wait_pipe(ane, &last->req, ev, kicked,
+				       (kicked - 1) & 1, true);
+		ane_submit_finish(ane, last, err);
+	} else if (kicked > waited) {
+		ane_submit_finish(ane, &ctx[(kicked - 1) & 1], err);
+	}
+	ane_dart_unmask(ane);
 	mutex_unlock(&ane->engine_lock);
 	return err;
 }
