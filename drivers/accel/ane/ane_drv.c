@@ -834,7 +834,7 @@ static int ane_submit_locked(struct drm_device *drm,
 			job[njob++] = to_bo(gem[bdx]);
 	job[njob++] = to_bo(btsp);
 
-	mutex_lock(&ane->engine_lock);
+	lockdep_assert_held(&ane->engine_lock);
 	if (ane->removed) {
 		err = -ENODEV;
 		goto unlock;
