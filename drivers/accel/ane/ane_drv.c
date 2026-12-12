@@ -766,7 +766,7 @@ struct ane_submit_ctx {
  * descriptor slots, but TM_PUSH copies the slot's ADDR/SIZE into the task
  * manager at the doorbell, so depth past two is bounded by the firmware's
  * pending-TD FIFO, not the slot count. */
-#define ANE_PIPE_DEPTH 4
+#define ANE_PIPE_DEPTH 8
 
 static void ane_submit_ctx_put(struct ane_submit_ctx *ctx)
 {
