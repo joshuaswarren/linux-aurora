@@ -14,6 +14,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/sysfs.h>
+#include <linux/uaccess.h>
 
 #include <drm/drm_accel.h>
 #include <drm/drm_debugfs.h>
@@ -663,7 +664,7 @@ static int ane_bo_init(struct drm_device *drm, void *data,
 		goto put;
 	}
 
-	mutex_lock(&ane->engine_lock);
+	lockdep_assert_held(&ane->engine_lock);
 	if (ane->removed) {
 		err = -ENODEV;
 		goto unlock_put;
@@ -748,10 +749,11 @@ VISIBLE_IF_KUNIT int ane_submit_check_sizes(const struct drm_ane_submit *args,
 }
 EXPORT_SYMBOL_IF_KUNIT(ane_submit_check_sizes);
 
-static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
+static int ane_submit_locked(struct drm_device *drm,
+			     const struct drm_ane_submit *args,
+			     struct drm_file *file)
 {
 	struct ane_device *ane = drm->dev_private;
-	struct drm_ane_submit *args = data;
 	struct drm_gem_object *gem[DRM_ANE_TILE_COUNT] = { 0 };
 	struct drm_gem_object *btsp = NULL;
 	struct ane_bo *job[DRM_ANE_TILE_COUNT + 1];
@@ -874,7 +876,6 @@ static int ane_submit(struct drm_device *drm, void *data, struct drm_file *file)
 				   err ? (u32)err : 0, ane_last_tmst);
 
 unlock:
-	mutex_unlock(&ane->engine_lock);
 put:
 	drm_gem_object_put(btsp);
 	for (int bdx = 0; bdx < DRM_ANE_TILE_COUNT; bdx++) {
@@ -884,11 +885,62 @@ put:
 	return err;
 }
 
+static int ane_submit(struct drm_device *drm, void *data,
+		     struct drm_file *file)
+{
+	struct ane_device *ane = drm->dev_private;
+	int err;
+
+	mutex_lock(&ane->engine_lock);
+	err = ane_submit_locked(drm, data, file);
+	mutex_unlock(&ane->engine_lock);
+	return err;
+}
+
+/*
+ * DRM_IOCTL_ANE_SUBMIT_BATCH: run a user array of submits back to back
+ * under one engine_lock hold. Each job still validates its own buffers
+ * and waits for its own completion; a failed job stops the batch and
+ * returns its error with the jobs before it already completed. The win
+ * is the removed per-ioctl churn: one syscall, one engine acquisition,
+ * and no idle window between a job's completion poll exiting and the
+ * next job's TQ write/doorbell.
+ */
+static int ane_submit_batch(struct drm_device *drm, void *data,
+			    struct drm_file *file)
+{
+	struct ane_device *ane = drm->dev_private;
+	struct drm_ane_submit_batch *args = data;
+	const struct drm_ane_submit __user *jobs =
+		u64_to_user_ptr(args->submits_ptr);
+	struct drm_ane_submit job;
+	u32 i;
+	int err = 0;
+
+	if (!args->count || args->count > DRM_ANE_SUBMIT_BATCH_MAX ||
+	    args->flags)
+		return -EINVAL;
+
+	mutex_lock(&ane->engine_lock);
+	for (i = 0; i < args->count; i++) {
+		if (copy_from_user(&job, jobs + i, sizeof(job))) {
+			err = -EFAULT;
+			break;
+		}
+		err = ane_submit_locked(drm, &job, file);
+		if (err)
+			break;
+	}
+	mutex_unlock(&ane->engine_lock);
+	return err;
+}
+
 static const struct drm_ioctl_desc ane_drm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(ANE_GET_CAPS, ane_get_caps, 0),
 	DRM_IOCTL_DEF_DRV(ANE_BO_INIT, ane_bo_init, 0),
 	DRM_IOCTL_DEF_DRV(ANE_BO_FREE, ane_bo_free, 0),
 	DRM_IOCTL_DEF_DRV(ANE_SUBMIT, ane_submit, 0),
+	DRM_IOCTL_DEF_DRV(ANE_SUBMIT_BATCH, ane_submit_batch, 0),
 };
 
 static ssize_t wedged_show(struct device *dev, struct device_attribute *attr,
