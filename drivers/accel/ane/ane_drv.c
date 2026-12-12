@@ -762,6 +762,12 @@ struct ane_submit_ctx {
 	u64 stats_idx;
 };
 
+/* Jobs allowed in flight inside one SUBMIT_BATCH. The TQ only has two
+ * descriptor slots, but TM_PUSH copies the slot's ADDR/SIZE into the task
+ * manager at the doorbell, so depth past two is bounded by the firmware's
+ * pending-TD FIFO, not the slot count. */
+#define ANE_PIPE_DEPTH 4
+
 static void ane_submit_ctx_put(struct ane_submit_ctx *ctx)
 {
 	drm_gem_object_put(ctx->btsp);
@@ -957,7 +963,7 @@ static int ane_submit_batch(struct drm_device *drm, void *data,
 	struct drm_ane_submit_batch *args = data;
 	const struct drm_ane_submit __user *jobs =
 		u64_to_user_ptr(args->submits_ptr);
-	struct ane_submit_ctx ctx[2];
+	struct ane_submit_ctx *ctx;
 	struct drm_ane_submit job;
 	u32 ev[2] = { 0, 0 };
 	u32 i, kicked = 0, waited = 0;
@@ -967,53 +973,64 @@ static int ane_submit_batch(struct drm_device *drm, void *data,
 	    args->flags)
 		return -EINVAL;
 
-	memset(ctx, 0, sizeof(ctx));
+	ctx = kcalloc(ANE_PIPE_DEPTH, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
 	mutex_lock(&ane->engine_lock);
 	ane_dart_mask(ane);
 	for (i = 0; i < args->count; i++) {
-		int slot = i & 1;
+		struct ane_submit_ctx *c = &ctx[i % ANE_PIPE_DEPTH];
+		struct ane_submit_ctx *w;
 
 		if (copy_from_user(&job, jobs + i, sizeof(job))) {
 			err = -EFAULT;
 			break;
 		}
-		err = ane_submit_prep_locked(drm, &job, file, &ctx[slot]);
+		err = ane_submit_prep_locked(drm, &job, file, c);
 		if (err)
 			break;
 		if (ane->stats_slots)
-			ctx[slot].stats_idx =
-				ane_stats_begin(&ane->stats_ctrs,
-						&ane->stats_ring, ktime_get_ns(),
-						ctx[slot].req.td_count);
-		err = ane_tm_kick(ane, &ctx[slot].req, slot, ev);
+			c->stats_idx = ane_stats_begin(&ane->stats_ctrs,
+						       &ane->stats_ring,
+						       ktime_get_ns(),
+						       c->req.td_count);
+		err = ane_tm_kick(ane, &c->req, i & 1, ev);
 		if (err) {
-			ane_submit_finish(ane, &ctx[slot], err);
+			ane_submit_finish(ane, c, err);
 			break;
 		}
 		kicked++;
-		if (i == 0)
+		if (kicked - waited < ANE_PIPE_DEPTH)
 			continue;
-		/* Job i-1 may still be executing while job i is staged:
-		 * wait only for its completion events, not engine idle. */
-		err = ane_tm_wait_pipe(ane, &ctx[(i - 1) & 1].req, ev, i,
-				       (i - 1) & 1, false);
-		ane_submit_finish(ane, &ctx[(i - 1) & 1], err);
+		/* The pipeline is full: wait only for the oldest job's
+		 * completion events, not engine idle -- newer jobs are
+		 * still executing behind it. */
+		w = &ctx[waited % ANE_PIPE_DEPTH];
+		err = ane_tm_wait_pipe(ane, &w->req, ev, waited + 1,
+				       waited & 1, false);
+		ane_submit_finish(ane, w, err);
 		waited++;
 		if (err)
 			break;
 	}
-	if (!err && kicked > waited) {
-		struct ane_submit_ctx *last = &ctx[(kicked - 1) & 1];
-		/* The batch tail: events AND engine idle, then hand the
-		 * queue back the way a completed submit does. */
-		err = ane_tm_wait_pipe(ane, &last->req, ev, kicked,
-				       (kicked - 1) & 1, true);
-		ane_submit_finish(ane, last, err);
-	} else if (kicked > waited) {
-		ane_submit_finish(ane, &ctx[(kicked - 1) & 1], err);
+	while (waited < kicked) {
+		struct ane_submit_ctx *w = &ctx[waited % ANE_PIPE_DEPTH];
+
+		/* The batch tail: events AND engine idle on the last job,
+		 * then hand the queue back the way a completed submit
+		 * does. After an earlier failure just drop the remaining
+		 * references; their lookups are extra refs. */
+		if (!err)
+			err = ane_tm_wait_pipe(ane, &w->req, ev, waited + 1,
+					       waited & 1,
+					       waited + 1 == kicked);
+		ane_submit_finish(ane, w, err);
+		waited++;
 	}
 	ane_dart_unmask(ane);
 	mutex_unlock(&ane->engine_lock);
+	kfree(ctx);
 	return err;
 }
 
