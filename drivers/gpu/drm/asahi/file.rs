@@ -465,6 +465,10 @@ impl File {
         if gpu.independent_queue_limits().is_some() {
             params.features |= crate::g17_queue_limits::FEATURE_INDEPENDENT_QUEUES;
         }
+        if gpu.supports_async_submit() {
+            // DRM_ASAHI_FEATURE_ASYNC_SUBMIT = 1ULL << 39 (aurora-silicon/linux#2679)
+            params.features |= 1u64 << 39;
+        }
         if gpu.supports_g18_graphics_scratch() {
             // DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, spelled as its value:
             // the incremental module build reuses pinned bindgen output.
@@ -1143,7 +1147,8 @@ impl File {
             data.flags,
         );
 
-        if data.flags != 0 || data.priority > uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
+        let async_flag: u32 = if device.gpu.supports_async_submit() { 1u32 << 0 } else { 0 };
+        if (data.flags & !async_flag) != 0 || data.priority > uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
             cls_pr_debug!(Errors, "queue_create: Invalid arguments\n");
             return Err(EINVAL);
         }
@@ -1166,7 +1171,7 @@ impl File {
         let _ = file_vm;
         core::mem::drop(guard);
 
-        let queue = device.gpu.new_queue(
+        let mut queue = device.gpu.new_queue(
             vm,
             ualloc,
             ualloc_priv,
@@ -1174,6 +1179,9 @@ impl File {
             uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority,
             data.usc_exec_base,
         )?;
+        if (data.flags & (1u32 << 0)) != 0 {
+            queue.set_async_submit()?;
+        }
 
         data.queue_id = resv.index().try_into()?;
         resv.fill(Arc::pin_init(new_mutex!(queue), GFP_KERNEL)?)?;
@@ -1365,5 +1373,18 @@ impl File {
 impl Drop for File {
     fn drop(&mut self) {
         mod_pr_debug!("[File {}]: Closing...\n", self.id);
+        // Drain every queue before field destructors run (self.vms drops before
+        // self.queues), so in-flight async jobs finish before Vm::drop unmaps.
+        let mut index = 0usize;
+        loop {
+            let next = self.queues.find(index, usize::MAX).map(|(idx, guard)| {
+                let q: Arc<Mutex<KBox<dyn queue::Queue>>> = guard.borrow().into();
+                (idx, q)
+            });
+            let Some((idx, q)) = next else { break };
+            q.lock().drain();
+            if idx == usize::MAX { break; }
+            index = idx + 1;
+        }
     }
 }

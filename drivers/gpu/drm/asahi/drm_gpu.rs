@@ -50,6 +50,8 @@ pub(crate) trait DrmGpu: Send + Sync {
     fn supports_g18_graphics_scratch(&self) -> bool { false }
     /// G18 1x 32x32 renders admit the native 40/56/72-byte samples (feature bit 9).
     fn supports_g18_native_tile_samples(&self) -> bool { false }
+    /// Queue creation accepts DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT.
+    fn supports_async_submit(&self) -> bool { false }
     fn independent_queue_limits(&self) -> Option<[u8; 16]> { None }
     /// Permanent submission-domain failure; querying must not reset firmware.
     fn submission_error(&self) -> i32 { 0 }

@@ -1044,11 +1044,17 @@ fn probe_t8152_drm(
         admit_msaa4: *crate::module_parameters::g18_admit_msaa4.value() != 0,
         admit_graphics_scratch:
             *crate::module_parameters::g18_admit_graphics_scratch.value() != 0,
+        async_submit_default: *crate::module_parameters::g18_async_submit.value() != 0,
     };
-    let gpu: Arc<dyn drm_gpu::DrmGpu> = Arc::new(
+    let g18_gpu = Arc::new(
         crate::g18_drm::G18DrmGpu::new(runtime, observed.as_ref(), config)?,
         GFP_KERNEL,
     )?;
+    let shutdown_owner: Arc<dyn G18Runtime> = Arc::new(
+        crate::g18_drm::G18DrmShutdown::new(g18_gpu.jobs_handle(), owner),
+        GFP_KERNEL,
+    )?;
+    let gpu: Arc<dyn drm_gpu::DrmGpu> = g18_gpu;
     let data = try_pin_init!(AsahiData {
         gpu, pdev: pdev.into(), resources: None, g17_runtime: None,
         g17_event_work <- new_work!("AsahiData::g17_event_work"),
@@ -1067,7 +1073,7 @@ fn probe_t8152_drm(
     (*drm).gpu.init()?;
     drm::driver::Registration::new_foreign_owned(&drm, pdev.as_ref(), 0)?;
     dev_info!(pdev.as_ref(), "G18_DRM registered render node (asahi, apple,agx-t8152)\n");
-    Ok(owner)
+    Ok(shutdown_owner)
 }
 
 fn prepare_t8152_device(

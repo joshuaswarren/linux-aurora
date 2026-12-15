@@ -174,6 +174,10 @@ kernel::prelude::module! {
             default: 1,
             description: "G18 DRM adapter: 1 admits single-dispatch compute commands (K1). 0 refuses them",
         },
+        g18_async_submit: u32 {
+            default: 0,
+            description: "G18 DRM adapter: 1 makes queues return once accepted when out_sync_count > 0 even without DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT; 0 (default) requires the UAPI queue flag",
+        },
         g18_compute_stream_bytes: u32 {
             default: 48,
             description: "G18 DRM adapter: largest compute control stream admitted, in bytes (48 to 4096; 48 is the single-dispatch profile and the default). Wider streams are admission only: what the firmware does with them is proven on hardware. Anything outside 48..4096 refuses to bind",
