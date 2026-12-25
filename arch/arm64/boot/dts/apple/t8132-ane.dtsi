@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The M4 Neural Engine. Enabled exactly as on the J713: iBoot pre-loads
+ * the personalized firmware and the loader reports it through
+ * /chosen/apple,ane-cold-boot, so there are no reserved-memory blocks to
+ * fill on this die. Included by each board that has been proven.
+ */
+
+&ane_dart0 {
+	status = "okay";
+};
+
+&ane_dart1 {
+	status = "okay";
+};
+
+&ane_dart2 {
+	status = "okay";
+};
+
+&ane {
+	status = "okay";
+};

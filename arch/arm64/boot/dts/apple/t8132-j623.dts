@@ -11,6 +11,7 @@
 
 #include "t8132.dtsi"
 #include "t8132-j623-j624.dtsi"
+#include "t8132-ane.dtsi"
 
 / {
 	compatible = "apple,j623", "apple,t8132", "apple,arm-platform";
